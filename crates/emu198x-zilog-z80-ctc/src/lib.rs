@@ -721,6 +721,47 @@ mod tests {
     }
 
     #[test]
+    fn vector_writes_to_channels_1_to_3_are_ignored() {
+        let mut ctc = Ctc::new();
+        ctc.write(0, 0x70);
+        for ch in 1u8..4 {
+            ctc.write(ch, 0x48); // D0=0: a vector, honoured only on channel 0
+            assert_eq!(ctc.vector_base(), 0x70, "channel {ch}");
+            assert!(!ctc.running(ch), "channel {ch}: not a control word");
+        }
+    }
+
+    #[test]
+    fn software_reset_with_time_constant_takes_the_next_byte_as_it() {
+        let mut ctc = Ctc::new();
+        program_timer(&mut ctc, 0, false, 10, false);
+        // Software reset with TC follows: D2, D1 and D0 set.
+        ctc.write(0, 0b0000_0111);
+        assert!(!ctc.running(0));
+        // D0=0 would be a vector, but a time constant is expected.
+        ctc.write(0, 0x04);
+        assert_eq!(ctc.vector_base(), 0x00);
+        assert!(ctc.running(0));
+        assert_eq!(ctc.read(0), 4);
+    }
+
+    #[test]
+    fn trg_edges_do_not_disturb_a_free_running_timer() {
+        let mut ctc = Ctc::new();
+        // ÷16 prescaler, time constant 3 → one ZC every 48 system clocks.
+        program_timer(&mut ctc, 0, false, 3, false);
+        let mut pulses = 0;
+        for i in 0..48 {
+            ctc.set_trg(0, i % 2 == 0);
+            ctc.tick();
+            if ctc.zc_to(0) {
+                pulses += 1;
+            }
+        }
+        assert_eq!(pulses, 1, "edges neither count nor restart the timer");
+    }
+
+    #[test]
     fn read_returns_live_counter() {
         let mut ctc = Ctc::new();
         program_timer(&mut ctc, 0, false, 10, false); // ÷16, TC 10
