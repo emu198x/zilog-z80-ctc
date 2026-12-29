@@ -127,6 +127,11 @@ impl Channel {
         }
     }
 
+    /// Whether the system clock is counting this channel down.
+    fn timing(&self) -> bool {
+        self.running && !self.counter_mode && !self.waiting_for_trigger
+    }
+
     /// Prescaler divisor for timer mode.
     fn prescaler_divisor(&self) -> u16 {
         if self.prescaler_256 { 256 } else { 16 }
@@ -278,7 +283,7 @@ impl Ctc {
             ch.zc_to = false;
 
             // Timer mode: prescaler divides the system clock.
-            if ch.running && !ch.counter_mode && !ch.waiting_for_trigger {
+            if ch.timing() {
                 ch.prescaler -= 1;
                 if ch.prescaler == 0 {
                     ch.prescaler = ch.prescaler_divisor();
@@ -304,6 +309,81 @@ impl Ctc {
                 }
             }
         }
+    }
+
+    /// Advance `clocks` system-clock cycles with every `CLK/TRG` level held,
+    /// exactly as that many calls to [`Self::tick`] would.
+    pub fn run(&mut self, clocks: u32) {
+        if clocks == 0 {
+            return;
+        }
+        // Only the first cycle can sample a changed `CLK/TRG` level.
+        self.tick();
+        let mut left = clocks - 1;
+        while left != 0 {
+            // Stop short of the cycle in which a timer next counts down.
+            let idle = self
+                .channels
+                .iter()
+                .filter(|ch| ch.timing())
+                .map(|ch| u32::from(ch.prescaler) - 1)
+                .min()
+                .unwrap_or(u32::MAX)
+                .min(left);
+            if idle == 0 {
+                self.tick();
+                left -= 1;
+                continue;
+            }
+            for ch in &mut self.channels {
+                ch.zc_to = false;
+                if ch.timing() {
+                    ch.prescaler -= idle as u16;
+                }
+            }
+            left -= idle;
+        }
+    }
+
+    /// How many cycles are sure to pass without a new interrupt request while
+    /// no `CLK/TRG` input has an active edge. `u32::MAX` if none is coming.
+    #[must_use]
+    pub fn quiet_clocks(&self) -> u32 {
+        self.channels
+            .iter()
+            .filter(|ch| ch.int_enable && ch.timing())
+            .map(|ch| {
+                u32::from(ch.prescaler)
+                    + u32::from(ch.counter - 1) * u32::from(ch.prescaler_divisor())
+                    - 1
+            })
+            .min()
+            .unwrap_or(u32::MAX)
+    }
+
+    /// How many active `CLK/TRG` edges a channel can take before one could
+    /// lead to an interrupt request: `None` if they do nothing at all.
+    #[must_use]
+    pub fn quiet_edges(&self, channel: u8) -> Option<u32> {
+        let ch = &self.channels[(channel & 0x03) as usize];
+        if ch.waiting_for_trigger {
+            // The first edge starts a timer.
+            Some(0)
+        } else if ch.running && ch.counter_mode {
+            Some(if ch.int_enable {
+                u32::from(ch.counter) - 1
+            } else {
+                u32::MAX
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The `CLK/TRG` level a channel sampled in the last cycle.
+    #[must_use]
+    pub fn sampled_trg(&self, channel: u8) -> bool {
+        self.channels[(channel & 0x03) as usize].prev_trg
     }
 
     /// Whether the chip is currently requesting an interrupt (the `INT`
@@ -798,5 +878,84 @@ mod tests {
     fn load_state_rejects_truncated() {
         let mut ctc = Ctc::new();
         assert!(ctc.load_state(&[0u8; 4]).is_err());
+    }
+
+    /// A batch must equal single ticks, and no request may arrive sooner than
+    /// `quiet_clocks` and `quiet_edges` say, whatever has been programmed.
+    #[test]
+    fn a_batch_matches_single_ticks() {
+        let mut state = 0x05EE_DC7C_u64;
+        let mut rng = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % n
+        };
+        let (mut batched, mut stepped) = (Ctc::new(), Ctc::new());
+        let (mut requests, mut longest) = (0, 0);
+        for turn in 0..200_000 {
+            for _ in 0..rng(3) {
+                let channel = rng(4) as u8;
+                let value = match rng(4) {
+                    0 => rng(256) as u8,
+                    1 => rng(12) as u8,
+                    _ => rng(256) as u8 | 0x05,
+                };
+                match rng(8) {
+                    0..=3 => {
+                        batched.write(channel, value);
+                        stepped.write(channel, value);
+                    }
+                    4 | 5 => {
+                        batched.set_trg(channel, value & 1 != 0);
+                        stepped.set_trg(channel, value & 1 != 0);
+                    }
+                    6 => assert_eq!(batched.acknowledge(), stepped.acknowledge()),
+                    _ => {
+                        batched.reti();
+                        stepped.reti();
+                    }
+                }
+            }
+            let clocks = [rng(4), rng(40), rng(700), rng(20_000)][rng(4) as usize] as u32;
+            let edge = |ch: &Channel| {
+                ch.trg != ch.prev_trg
+                    && ch.trg == ch.rising_edge
+                    && (ch.waiting_for_trigger || (ch.counter_mode && ch.running))
+            };
+            for index in 0..4 {
+                let ch = &stepped.channels[index];
+                let counts = ch.waiting_for_trigger || (ch.counter_mode && ch.running);
+                assert_eq!(stepped.quiet_edges(index as u8).is_some(), counts);
+                if edge(ch) && stepped.quiet_edges(index as u8) != Some(0) {
+                    let mut one = Ctc::new();
+                    one.load_state(&stepped.save_state()).expect("loads");
+                    let pending = one.channels[index].int_pending;
+                    one.tick();
+                    assert_eq!(one.channels[index].int_pending, pending, "turn {turn}");
+                }
+            }
+            let quiet = if stepped.channels.iter().any(edge) {
+                0
+            } else {
+                stepped.quiet_clocks()
+            };
+            let pending = stepped.channels.each_ref().map(|ch| ch.int_pending);
+            batched.run(clocks);
+            for clock in 0..clocks {
+                stepped.tick();
+                if clock < quiet {
+                    let now = stepped.channels.each_ref().map(|ch| ch.int_pending);
+                    assert_eq!(now, pending, "turn {turn}: a request at clock {clock}");
+                    longest = longest.max(clock);
+                }
+            }
+            requests += usize::from(stepped.interrupt());
+            assert_eq!(batched.save_state(), stepped.save_state(), "turn {turn}");
+        }
+        assert!(
+            requests > 1000 && longest > 1000,
+            "the programs did too little"
+        );
     }
 }
